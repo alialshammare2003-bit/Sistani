@@ -1,11 +1,17 @@
 import type { SearchHit } from '@/lib/search';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash';
+const FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+];
 const GEMINI_BASE_URL =
   process.env.GEMINI_API_BASE_URL?.trim().replace(/\/$/, '') ||
   'https://generativelanguage.googleapis.com/v1beta';
-const REQUEST_TIMEOUT_MS = 60_000;
-const MAX_SOURCE_CHARS = 2600;
+const PER_MODEL_TIMEOUT_MS = 18_000;
+const MAX_SOURCE_CHARS = 8000;
 
 export const RAG_DISCLAIMER =
   'هذه الميزة أداة بحث مساعدة تعتمد على النصوص المسترجعة من قاعدة البيانات فقط، وليست جهة إفتاء مستقلة ولا تُصدر فتاوى. المرجع الرسمي والوحيد هو موقع مكتب المرجع الديني الأعلى السيد علي السيستاني (sistani.org).';
@@ -49,7 +55,7 @@ export function buildUserPrompt(question: string, hits: SearchHit[]): string {
 
     const body =
       doc.source_type === 'qa'
-        ? `السؤال: ${clip(doc.question, 900)}\nالجواب: ${clip(doc.answer, MAX_SOURCE_CHARS)}`
+        ? `السؤال: ${clip(doc.question, 1500)}\nالجواب: ${clip(doc.answer, MAX_SOURCE_CHARS)}`
         : clip(doc.raw_text, MAX_SOURCE_CHARS);
 
     return `=== [المصدر ${index + 1}] ===
@@ -74,124 +80,146 @@ export async function askGemini(
   hits: SearchHit[],
 ): Promise<GeminiResult> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const primary = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
 
   if (!apiKey) {
     return {
       ok: false,
       answer: '',
-      model,
+      model: primary,
       status: 503,
       error:
         'متغير البيئة GEMINI_API_KEY غير مهيّأ على الخادم. أضِفه إلى ملف .env.local ثم أعد تشغيل الخادم.',
     };
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const candidates = Array.from(new Set([primary, ...FALLBACK_MODELS]));
+  let lastError: GeminiResult | null = null;
 
-  try {
-    const response = await fetch(
-      `${GEMINI_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_INSTRUCTION }],
+  for (const model of candidates) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), PER_MODEL_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(
+        `${GEMINI_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
           },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: buildUserPrompt(question, hits) }],
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: SYSTEM_INSTRUCTION }],
             },
-          ],
-          generationConfig: {
-            maxOutputTokens: 8192,
-            ...(model.startsWith('gemini-4') || model.startsWith('gemini-3')
-              ? { thinkingConfig: { thinkingLevel: 'low' } }
-              : { temperature: 0.15, topP: 0.9 }),
-          },
-          safetySettings: [
-            { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
-            { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
-            { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
-            { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
-          ],
-        }),
-        signal: controller.signal,
-        cache: 'no-store',
-      },
-    );
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: buildUserPrompt(question, hits) }],
+              },
+            ],
+            generationConfig: {
+              maxOutputTokens: 8192,
+              ...(model.startsWith('gemini-4') || model.startsWith('gemini-3')
+                ? { thinkingConfig: { thinkingLevel: 'low' } }
+                : { temperature: 0.15, topP: 0.9 }),
+            },
+            safetySettings: [
+              { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+              { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+              { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+              { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+            ],
+          }),
+          signal: controller.signal,
+          cache: 'no-store',
+        },
+      );
 
-    if (!response.ok) {
-      const details = await safeReadText(response);
-      return {
+      if (!response.ok) {
+        const details = await safeReadText(response);
+        lastError = {
+          ok: false,
+          answer: '',
+          model,
+          status: response.status,
+          error: describeHttpError(response.status, details),
+        };
+        if ([404, 429, 500, 503, 504].includes(response.status)) {
+          continue;
+        }
+        return lastError;
+      }
+
+      const payload = (await response.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+          finishReason?: string;
+        }>;
+        promptFeedback?: { blockReason?: string };
+      };
+
+      if (payload.promptFeedback?.blockReason) {
+        return {
+          ok: false,
+          answer: '',
+          model,
+          status: 451,
+          error: `تم حجب الطلب من واجهة Gemini (${payload.promptFeedback.blockReason}).`,
+        };
+      }
+
+      const candidate = payload.candidates?.[0];
+      const text =
+        candidate?.content?.parts
+          ?.filter((part) => !part.thought)
+          .map((part) => part.text ?? '')
+          .join('')
+          .trim() ?? '';
+
+      if (!text) {
+        lastError = {
+          ok: false,
+          answer: '',
+          model,
+          status: 502,
+          error: `لم تُعِد واجهة Gemini أي نص (finishReason: ${
+            candidate?.finishReason ?? 'غير معروف'
+          }).`,
+        };
+        continue;
+      }
+
+      return { ok: true, answer: text, model };
+    } catch (error) {
+      const aborted = error instanceof Error && error.name === 'AbortError';
+      lastError = {
         ok: false,
         answer: '',
         model,
-        status: response.status,
-        error: describeHttpError(response.status, details),
+        status: aborted ? 504 : 502,
+        error: aborted
+          ? 'انتهت مهلة الاتصال بواجهة Gemini قبل استلام الإجابة.'
+          : `تعذّر الاتصال بواجهة Gemini: ${
+              error instanceof Error ? error.message : 'خطأ غير معروف'
+            }`,
       };
+      continue;
+    } finally {
+      clearTimeout(timeout);
     }
+  }
 
-    const payload = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-        finishReason?: string;
-      }>;
-      promptFeedback?: { blockReason?: string };
-    };
-
-    if (payload.promptFeedback?.blockReason) {
-      return {
-        ok: false,
-        answer: '',
-        model,
-        status: 451,
-        error: `تم حجب الطلب من واجهة Gemini (${payload.promptFeedback.blockReason}).`,
-      };
-    }
-
-    const candidate = payload.candidates?.[0];
-    const text =
-      candidate?.content?.parts
-        ?.map((part) => part.text ?? '')
-        .join('')
-        .trim() ?? '';
-
-    if (!text) {
-      return {
-        ok: false,
-        answer: '',
-        model,
-        status: 502,
-        error: `لم تُعِد واجهة Gemini أي نص (finishReason: ${
-          candidate?.finishReason ?? 'غير معروف'
-        }).`,
-      };
-    }
-
-    return { ok: true, answer: text, model };
-  } catch (error) {
-    const aborted = error instanceof Error && error.name === 'AbortError';
-    return {
+  return (
+    lastError ?? {
       ok: false,
       answer: '',
-      model,
-      status: aborted ? 504 : 502,
-      error: aborted
-        ? 'انتهت مهلة الاتصال بواجهة Gemini قبل استلام الإجابة.'
-        : `تعذّر الاتصال بواجهة Gemini: ${
-            error instanceof Error ? error.message : 'خطأ غير معروف'
-          }`,
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
+      model: primary,
+      status: 503,
+      error: 'تعذّر الحصول على إجابة من جميع نماذج Gemini الاحتياطية حالياً.',
+    }
+  );
 }
 
 async function safeReadText(response: Response): Promise<string> {
