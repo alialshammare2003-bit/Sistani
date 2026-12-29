@@ -110,9 +110,10 @@ export async function askGemini(
             },
           ],
           generationConfig: {
-            temperature: 0.15,
-            topP: 0.9,
-            maxOutputTokens: 2048,
+            maxOutputTokens: 8192,
+            ...(model.startsWith('gemini-4') || model.startsWith('gemini-3')
+              ? { thinkingConfig: { thinkingLevel: 'low' } }
+              : { temperature: 0.15, topP: 0.9 }),
           },
           safetySettings: [
             { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
