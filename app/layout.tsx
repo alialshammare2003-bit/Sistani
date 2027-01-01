@@ -3,6 +3,7 @@ import './globals.css';
 
 export const metadata: Metadata = {
   title: 'البحث الذكي في فتاوى واستفتاءات السيد السيستاني',
+    verification: { google: '8p8gcA11RMFObeovj_mA9T-AdqI1pF6AumcUnEoCUIA' },
   description:
     'محرك بحث فوري (RTL) في فتاوى واستفتاءات موقع المرجع الديني الأعلى السيد علي السيستاني، مع عرض النصوص الحرفية وروابطها الأصلية وإجابات مساعدة (RAG) مستندة إلى النصوص فقط.',
   applicationName: 'البحث الذكي في الفتاوى والاستفتاءات',
